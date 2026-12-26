@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#123b5d">
+  <meta name="description" content="CommVerge onsite work logging with Freshdesk synchronization">
+  <title>Commverge Solutions Ltd Work Logging Freshdesk system</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/commverge_logo.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand-row">
+        <img class="brand-logo" src="assets/commverge_logo.png" alt="CommVerge Solutions logo">
+        <span class="web-badge">WEB</span>
+      </div>
+      <h1>Commverge Solutions Ltd Work Logging Freshdesk system</h1>
+      <p class="header-subtitle">Onsite work records · mobile friendly · browser based</p>
+      <button id="settings-button" class="header-button" type="button">Settings</button>
+    </header>
+
+    <main>
+      <section id="list-view" class="view" aria-labelledby="records-heading">
+        <div class="list-toolbar">
+          <div>
+            <h2 id="records-heading">Work records</h2>
+            <p id="record-count" class="muted">0 records</p>
+          </div>
+          <button id="export-button" class="secondary-button" type="button">Export JSON</button>
+        </div>
+        <label class="filter-label" for="filter-input">Filter records</label>
+        <input id="filter-input" class="text-input" type="search" placeholder="Engineer, customer, location or ticket ID" autocomplete="off">
+        <div id="records" class="records" aria-live="polite"></div>
+        <div id="empty-state" class="empty-state" hidden>
+          <strong>No records yet</strong>
+          <p>Tap <b>+ Add record</b> to create your first onsite work record.</p>
+        </div>
+        <div class="bottom-bar">
+          <button id="add-button" class="primary-button add-button" type="button">+ Add record</button>
+          <span id="version-label" class="version-label">v1.0-web</span>
+        </div>
+      </section>
+
+      <section id="form-view" class="view" aria-labelledby="form-heading" hidden>
+        <div class="view-heading">
+          <button id="back-button" class="secondary-button" type="button">← Back</button>
+          <h2 id="form-heading">Add record</h2>
+        </div>
+        <form id="record-form" novalidate>
+          <input id="record-id" type="hidden">
+          <div class="form-grid">
+            <label class="field field-full" for="engineer">Field technician <span class="required">*</span>
+              <select id="engineer" class="text-input" required></select>
+            </label>
+            <button id="refresh-technicians" class="secondary-button field-full compact-button" type="button">↻ Load technicians from Freshdesk</button>
+
+            <label class="field" for="endUserName">End user name <span class="required">*</span>
+              <input id="endUserName" class="text-input" type="text" required autocomplete="name">
+            </label>
+            <label class="field" for="endUserEmail">End user email <span class="required">*</span>
+              <input id="endUserEmail" class="text-input" type="email" required autocomplete="email">
+            </label>
+            <label class="field" for="endUserPhone">End user phone <span class="required">*</span>
+              <input id="endUserPhone" class="text-input" type="tel" required autocomplete="tel">
+            </label>
+            <label class="field" for="location">Location
+              <input id="location" class="text-input" type="text" placeholder="Site / location">
+            </label>
+
+            <label class="field" for="date">Date <span class="required">*</span>
+              <input id="date" class="text-input" type="date" required>
+            </label>
+            <label class="field" for="startTime">Start time <span class="required">*</span>
+              <input id="startTime" class="text-input" type="time" required>
+            </label>
+            <label class="field" for="endTime">End time <span class="required">*</span>
+              <input id="endTime" class="text-input" type="time" required>
+            </label>
+            <label class="field" for="duration">Duration
+              <input id="duration" class="text-input" type="text" placeholder="Calculated automatically" readonly>
+            </label>
+            <label class="check-field field-full" for="durationManual">
+              <input id="durationManual" type="checkbox">
+              <span>Enter duration manually (supports 1.5h, 90m or 90)</span>
+            </label>
+
+            <label class="field" for="status">Status
+              <select id="status" class="text-input">
+                <option>Open</option>
+                <option>Pending</option>
+                <option>Resolved</option>
+                <option>Closed</option>
+              </select>
+            </label>
+            <label class="field" for="parentTicketId">Parent ticket ID
+              <input id="parentTicketId" class="text-input" type="text" inputmode="numeric" placeholder="Optional">
+            </label>
+            <label class="field field-full" for="description">Description <span class="required">*</span>
+              <textarea id="description" class="text-input" rows="5" required placeholder="Work performed, findings and follow-up actions"></textarea>
+            </label>
+          </div>
+          <label class="check-field sync-check" for="syncNow">
+            <input id="syncNow" type="checkbox" checked>
+            <span>Save and sync to Freshdesk now <small>(you will be asked to confirm before any ticket is created or updated)</small></span>
+          </label>
+          <div id="form-error" class="form-error" role="alert" hidden></div>
+          <div class="form-actions">
+            <button id="save-button" class="primary-button" type="submit">Save record</button>
+            <button id="cancel-button" class="secondary-button" type="button">Cancel</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="settings-view" class="view" aria-labelledby="settings-heading" hidden>
+        <div class="view-heading">
+          <button id="settings-back-button" class="secondary-button" type="button">← Back</button>
+          <h2 id="settings-heading">Settings &amp; backup</h2>
+        </div>
+        <div class="settings-card">
+          <h3>Freshdesk connection</h3>
+          <p class="muted">The API key must be kept on the web server, never in this browser page. Configure <code>FRESHDESK_API_KEY</code> on the server.</p>
+          <label class="field" for="sync-endpoint">Same-origin sync endpoint
+            <input id="sync-endpoint" class="text-input" type="text" value="/api/freshdesk">
+          </label>
+          <div class="button-row">
+            <button id="test-connection" class="secondary-button" type="button">Test connection</button>
+            <button id="refresh-technicians-settings" class="secondary-button" type="button">Reload technicians</button>
+          </div>
+          <div id="connection-status" class="connection-status" role="status"></div>
+        </div>
+        <div class="settings-card">
+          <h3>Technician list</h3>
+          <p class="muted">Optional manual list: one technician per line, formatted as <code>Name|agentId</code>. Leave blank to use the bundled list.</p>
+          <label class="field" for="manual-technicians">Manual technicians
+            <textarea id="manual-technicians" class="text-input" rows="7" placeholder="Name|11046698064"></textarea>
+          </label>
+          <button id="save-settings" class="primary-button" type="button">Save settings</button>
+        </div>
+        <div class="settings-card">
+          <h3>Backup</h3>
+          <p class="muted">Records are stored in this browser's localStorage. Export regularly and import the JSON file on another device or browser.</p>
+          <div class="button-row">
+            <button id="import-button" class="secondary-button" type="button">Import JSON</button>
+            <input id="import-file" type="file" accept="application/json,.json" hidden>
+          </div>
+        </div>
+      </section>
+    </main>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

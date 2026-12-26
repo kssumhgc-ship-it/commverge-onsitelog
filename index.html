@@ -121,9 +121,9 @@
         </div>
         <div class="settings-card">
           <h3>Freshdesk connection</h3>
-          <p class="muted">The API key must be kept on the web server, never in this browser page. Configure <code>FRESHDESK_API_KEY</code> on the server.</p>
-          <label class="field" for="sync-endpoint">Same-origin sync endpoint
-            <input id="sync-endpoint" class="text-input" type="text" value="/api/freshdesk">
+          <p class="muted">The Freshdesk API key lives on the Cloudflare Worker proxy, never in this page. The default endpoint below is the deployed Worker; you can point it at a same-origin <code>/api/freshdesk</code> server instead when running <code>web_server.py</code> locally.</p>
+          <label class="field" for="sync-endpoint">Freshdesk sync endpoint (Worker proxy URL)
+            <input id="sync-endpoint" class="text-input" type="text" value="https://freshdesk-api-proxy.kssumhgc.workers.dev">
           </label>
           <div class="button-row">
             <button id="test-connection" class="secondary-button" type="button">Test connection</button>

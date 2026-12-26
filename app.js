@@ -382,6 +382,9 @@ async function responseJSON(response) {
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) return response.json();
   const body = await response.text();
+  if (contentType.includes('text/html') || /^\s*<!doctype html/i.test(body)) {
+    throw new Error(`HTTP ${response.status} returned HTML instead of JSON. The sync endpoint may not be a deployed backend.`);
+  }
   throw new Error(body.slice(0, 180) || `HTTP ${response.status}`);
 }
 

@@ -1,9 +1,14 @@
 'use strict';
 
 /* CommVerge Onsite Log — dependency-free web version.
- * Records live in localStorage. Freshdesk writes go through the optional
- * same-origin server proxy and always require an explicit confirmation.
+ * Records live in localStorage. Freshdesk writes go through the Cloudflare
+ * Worker proxy (or a same-origin server proxy) and always require an
+ * explicit confirmation.
  */
+
+// Cloudflare Worker proxy that holds the Freshdesk API key server-side.
+// GitHub Pages cannot run a backend, so this is the default sync endpoint.
+const DEFAULT_SYNC_ENDPOINT = 'https://freshdesk-api-proxy.kssumhgc.workers.dev';
 
 const RECORDS_KEY = 'onsiteLogRecords.v1';
 const SETTINGS_KEY = 'onsiteLogSettings.v1';
@@ -85,7 +90,7 @@ function loadRecords() {
 function loadSettings() {
   const value = readJSON(SETTINGS_KEY, {});
   return {
-    syncEndpoint: text(value.syncEndpoint).trim() || '/api/freshdesk',
+    syncEndpoint: text(value.syncEndpoint).trim() || DEFAULT_SYNC_ENDPOINT,
     manualTechnicians: text(value.manualTechnicians)
   };
 }
@@ -498,7 +503,7 @@ async function handleImport(event) {
 
 function saveSettings() {
   settings = {
-    syncEndpoint: $('sync-endpoint').value.trim() || '/api/freshdesk',
+    syncEndpoint: $('sync-endpoint').value.trim() || DEFAULT_SYNC_ENDPOINT,
     manualTechnicians: $('manual-technicians').value.trim()
   };
   writeJSON(SETTINGS_KEY, settings);

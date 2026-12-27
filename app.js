@@ -12,13 +12,14 @@ const DEFAULT_SYNC_ENDPOINT = 'https://freshdesk-api-proxy.kssumhgc.workers.dev'
 
 const RECORDS_KEY = 'onsiteLogRecords.v1';
 const SETTINGS_KEY = 'onsiteLogSettings.v1';
-const TECHNICIANS_KEY = 'onsiteLogTechnicians.v1';
+// Bumped to v2 so any stale cached technician list (e.g. the old 16-agent
+// list from the un-filtered /agents endpoint) is invalidated on next load.
+const TECHNICIANS_KEY = 'onsiteLogTechnicians.v2';
 const LAST_TECHNICIAN_KEY = 'onsiteLogLastTechnician.v1';
 
+// Bundled fallback = active members of the Field Service Group (group_id 11000008814),
+// matching the APK's group-based technician list. Kept in sync with Worker /agents.
 const DEFAULT_TECHNICIANS = [
-  { name: 'Jacky Chu Field', id: 11046698064 },
-  { name: 'Ching Chan Field', id: 11046709185 },
-  { name: 'Ken Tsang Field', id: 11046709191 },
   { name: 'Shan Sum Field', id: 11046709194 },
   { name: 'Jeff Chan Field', id: 11046709196 },
   { name: 'Creighton Ho Field', id: 11046709199 },

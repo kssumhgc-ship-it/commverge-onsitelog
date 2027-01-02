@@ -28,6 +28,7 @@
           <div>
             <h2 id="records-heading">Work records</h2>
             <p id="record-count" class="muted">0 records</p>
+            <p id="live-indicator" class="muted">Live from Freshdesk…</p>
           </div>
           <button id="export-button" class="secondary-button" type="button">Export JSON</button>
         </div>
@@ -40,7 +41,7 @@
         </div>
         <div class="bottom-bar">
           <button id="add-button" class="primary-button add-button" type="button">+ Add record</button>
-          <span id="version-label" class="version-label">v1.0-web</span>
+          <span id="version-label" class="version-label">v2.0-web</span>
         </div>
       </section>
 
@@ -102,10 +103,6 @@
               <textarea id="description" class="text-input" rows="5" required placeholder="Work performed, findings and follow-up actions"></textarea>
             </label>
           </div>
-          <label class="check-field sync-check" for="syncNow">
-            <input id="syncNow" type="checkbox" checked>
-            <span>Save and sync to Freshdesk now <small>(you will be asked to confirm before any ticket is created or updated)</small></span>
-          </label>
           <div id="form-error" class="form-error" role="alert" hidden></div>
           <div class="form-actions">
             <button id="save-button" class="primary-button" type="submit">Save record</button>
@@ -140,12 +137,8 @@
           <button id="save-settings" class="primary-button" type="button">Save settings</button>
         </div>
         <div class="settings-card">
-          <h3>Backup</h3>
-          <p class="muted">Records are stored in this browser's localStorage. Export regularly and import the JSON file on another device or browser.</p>
-          <div class="button-row">
-            <button id="import-button" class="secondary-button" type="button">Import JSON</button>
-            <input id="import-file" type="file" accept="application/json,.json" hidden>
-          </div>
+          <h3>Real-time sync</h3>
+          <p class="muted">Records are <b>not</b> stored on this device. Every record lives in Freshdesk and the list below is fetched live, so everyone sees the same up-to-date information. Export JSON gives you a snapshot of the current live list.</p>
         </div>
       </section>
     </main>

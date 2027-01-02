@@ -92,6 +92,9 @@ function openForm(record) {
 }
 
 function fillDefaults(record) {
+  el("endUserName").value = record?.endUserName || "";
+  el("endUserEmail").value = record?.endUserEmail || "";
+  el("endUserPhone").value = record?.endUserPhone || "";
   el("date").value = record?.date || todayISO();
   el("endDate").value = record?.endDate || record?.date || todayISO();
   el("startTime").value = record?.startTime || "";

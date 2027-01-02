@@ -63,8 +63,9 @@ function bindForm() {
   el("record-form").addEventListener("submit", saveRecord);
   el("cancel-button").addEventListener("click", () => showView("list"));
   el("refresh-technicians").addEventListener("click", loadTechnicians);
-  ["startTime", "endTime"].forEach((id) => {
+  ["date", "endDate", "startTime", "endTime"].forEach((id) => {
     el(id).addEventListener("change", () => {
+      if (id === "date" && !el("endDate").value) el("endDate").value = el("date").value;
       if (!el("durationManual").checked) calculateDuration();
     });
   });
@@ -92,6 +93,7 @@ function openForm(record) {
 
 function fillDefaults(record) {
   el("date").value = record?.date || todayISO();
+  el("endDate").value = record?.endDate || record?.date || todayISO();
   el("startTime").value = record?.startTime || "";
   el("endTime").value = record?.endTime || "";
   el("status").value = record?.status || "Open";
@@ -159,9 +161,10 @@ function normalizeRecord(record) {
     endUserEmail: text(record.endUserEmail),
     endUserPhone: text(record.endUserPhone),
     date: text(record.date),
+    endDate: text(record.endDate) || text(record.date),
     startTime: text(record.startTime),
     endTime: text(record.endTime),
-    durationMinutes: Number(record.durationMinutes) || computeMinutes(record.startTime, record.endTime),
+    durationMinutes: Number(record.durationMinutes) || computeMinutes(record.startTime, record.endTime, text(record.date), text(record.endDate) || text(record.date)),
     durationManual: Boolean(record.durationManual),
     description: text(record.description),
     location: text(record.location),
@@ -186,7 +189,7 @@ async function saveRecord(event) {
   const action = state.editingId ? "update" : "create";
   const confirmed = window.confirm(
     `${action === "update" ? "Update" : "Create"} the Freshdesk ticket for this record?\n\n` +
-    `Engineer: ${record.engineer}\nEnd user: ${record.endUserName}\nDate: ${record.date} ${record.startTime}-${record.endTime}`
+    `Engineer: ${record.engineer}\nEnd user: ${record.endUserName}\nDate: ${record.date} ${record.startTime} - ${record.endDate} ${record.endTime}`
   );
   if (!confirmed) return;
 
@@ -207,7 +210,7 @@ async function syncRecord(record) {
     confirmed: true,
     record: {
       ...record,
-      durationMinutes: record.durationManual ? Number(record.durationMinutes) : computeMinutes(record.startTime, record.endTime),
+      durationMinutes: record.durationManual ? Number(record.durationMinutes) : computeMinutes(record.startTime, record.endTime, record.date, record.endDate),
       updatedAt: new Date().toISOString()
     }
   };
@@ -250,7 +253,7 @@ function readForm() {
   const endTime = el("endTime").value;
   const durationMinutes = el("durationManual").checked
     ? parseManualDuration(el("duration").value)
-    : computeMinutes(startTime, endTime);
+    : computeMinutes(startTime, endTime, el("date").value, el("endDate").value);
   return {
     ...(existing || {}),
     id: existing?.id || createId(),
@@ -261,6 +264,7 @@ function readForm() {
     endUserPhone: el("endUserPhone").value.trim(),
     location: el("location").value.trim(),
     date: el("date").value,
+    endDate: el("endDate").value || el("date").value,
     startTime,
     endTime,
     durationMinutes,
@@ -281,6 +285,8 @@ function validateRecord(record) {
   if (!validEmail(record.endUserEmail)) return "End user email is invalid.";
   if (!record.date) return "Date is required.";
   if (!record.startTime || !record.endTime) return "Start and end time are required.";
+  if (!record.endDate) return "End date is required.";
+  if (record.endDate < record.date) return "End date cannot be before the start date.";
   if (!record.description) return "Description is required.";
   if (record.durationManual && (!Number.isFinite(record.durationMinutes) || record.durationMinutes <= 0)) return "Enter a valid manual duration.";
   return "";
@@ -297,7 +303,7 @@ function renderRecords() {
         .toLowerCase()
         .includes(query);
     })
-    .sort((a, b) => new Date(`${b.date}T${b.endTime || "00:00"}`) - new Date(`${a.date}T${a.endTime || "00:00"}`));
+    .sort((a, b) => new Date(`${b.endDate || b.date}T${b.endTime || "00:00"}`) - new Date(`${a.endDate || a.date}T${a.endTime || "00:00"}`));
 
   el("record-count").textContent = `${records.length} of ${state.records.length} records`;
   const container = el("records");
@@ -316,7 +322,10 @@ function recordCard(record) {
   const header = document.createElement("div");
   header.className = "record-header";
   const title = document.createElement("div");
-  title.innerHTML = `<strong>${escapeHtml(record.engineer)}</strong><span>${escapeHtml(record.date)} · ${escapeHtml(record.startTime)}-${escapeHtml(record.endTime)}</span>`;
+  const endTimeLabel = record.endDate && record.endDate !== record.date
+    ? `${escapeHtml(record.endDate)} ${escapeHtml(record.endTime)}`
+    : escapeHtml(record.endTime);
+  title.innerHTML = `<strong>${escapeHtml(record.engineer)}</strong><span>${escapeHtml(record.date)} · ${escapeHtml(record.startTime)}-${endTimeLabel}</span>`;
   const chips = document.createElement("div");
   chips.className = "chips";
   chips.innerHTML = `<span class="chip ${record.freshdeskTicketId ? "ok" : "warn"}">${escapeHtml(syncLabel)}</span><span class="chip ${statusClass(record.status)}">${escapeHtml(record.status)}</span>`;
@@ -489,10 +498,20 @@ function normalizeEndpoint(value) {
   }
 }
 
-function computeMinutes(start, end) {
+function computeMinutes(start, end, startDate = "", endDate = "") {
   const s = parseTime(start);
   const e = parseTime(end);
   if (s === null || e === null) return 0;
+  // When both dates are given (new records / records with endDate), cross-midnight
+  // work is computed from real datetimes so multi-day spans are exact.
+  if (startDate && endDate && /^\d{4}-\d{2}-\d{2}$/.test(startDate) && /^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    const startMs = new Date(`${startDate}T${start}:00`).getTime();
+    const endMs = new Date(`${endDate}T${end}:00`).getTime();
+    if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      const diff = Math.round((endMs - startMs) / 60000);
+      return diff > 0 ? diff : 0;
+    }
+  }
   let diff = e - s;
   if (diff < 0) diff += 24 * 60;
   return diff;
@@ -526,7 +545,7 @@ function parseManualDuration(value) {
 }
 
 function calculateDuration() {
-  const minutes = computeMinutes(el("startTime").value, el("endTime").value);
+  const minutes = computeMinutes(el("startTime").value, el("endTime").value, el("date").value, el("endDate").value);
   el("duration").value = minutes ? formatDuration(minutes) : "";
 }
 

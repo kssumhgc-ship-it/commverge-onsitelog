@@ -16,9 +16,11 @@ const FALLBACK_TECHNICIANS = [
 ];
 const REFRESH_INTERVAL_MS = 20000;
 
+const initialSettings = loadSettings();
+
 const state = {
-  settings: loadSettings(),
-  technicians: loadTechniciansFromSettings(),
+  settings: initialSettings,
+  technicians: loadTechniciansFromSettings(initialSettings),
   records: [],          // always mirrored from Freshdesk, never persisted
   editingId: "",
   refreshTimer: null,
@@ -427,8 +429,8 @@ function loadSettings() {
   }
 }
 
-function loadTechniciansFromSettings() {
-  const manual = (state.settings.manualTechnicians || "")
+function loadTechniciansFromSettings(settings = state.settings) {
+  const manual = (settings.manualTechnicians || "")
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)

@@ -1,560 +1,563 @@
-'use strict';
+// Commverge Solutions Ltd Work Logging — Freshdesk real-time mode.
+// Records are NOT stored on this device. Freshdesk tickets are the single
+// source of truth: the list is fetched live from the Worker proxy and
+// auto-refreshed every 20s, so everyone (website or APK) sees the same data.
 
-/* CommVerge Onsite Log — dependency-free web version.
- * Records live in localStorage. Freshdesk writes go through the Cloudflare
- * Worker proxy (or a same-origin server proxy) and always require an
- * explicit confirmation.
- */
-
-// Cloudflare Worker proxy that holds the Freshdesk API key server-side.
-// GitHub Pages cannot run a backend, so this is the default sync endpoint.
-const DEFAULT_SYNC_ENDPOINT = 'https://freshdesk-api-proxy.kssumhgc.workers.dev';
-
-const RECORDS_KEY = 'onsiteLogRecords.v1';
-const SETTINGS_KEY = 'onsiteLogSettings.v1';
-// Bumped to v2 so any stale cached technician list (e.g. the old 16-agent
-// list from the un-filtered /agents endpoint) is invalidated on next load.
-const TECHNICIANS_KEY = 'onsiteLogTechnicians.v2';
-const LAST_TECHNICIAN_KEY = 'onsiteLogLastTechnician.v1';
-
-// Bundled fallback = active members of the Field Service Group (group_id 11000008814),
-// matching the APK's group-based technician list. Kept in sync with Worker /agents.
-const DEFAULT_TECHNICIANS = [
-  { name: 'Shan Sum Field', id: 11046709194 },
-  { name: 'Jeff Chan Field', id: 11046709196 },
-  { name: 'Creighton Ho Field', id: 11046709199 },
-  { name: 'Philip Li Field', id: 11048982344 },
-  { name: 'Anthony.tsai.field', id: 11050912821 },
-  { name: 'Ringo Cheung Field', id: 11051822557 }
+const STORAGE_PREFIX = "commverge-onsitelog";
+const SETTINGS_KEY = `${STORAGE_PREFIX}:settings`;
+const DEFAULT_ENDPOINT = "https://freshdesk-api-proxy.kssumhgc.workers.dev";
+const FALLBACK_TECHNICIANS = [
+  { name: "Shan Sum Field", agentId: 11046709194 },
+  { name: "Coco So", agentId: 11043020391 },
+  { name: "Rico Chan", agentId: 11046769509 },
+  { name: "William Yeung", agentId: 11046771883 },
+  { name: "Wilson Yip", agentId: 11047309842 },
+  { name: "Ka Chun Chu", agentId: 11047313653 }
 ];
+const REFRESH_INTERVAL_MS = 20000;
 
-const STATUS_TO_FRESHDESK = { Open: 2, Pending: 3, Resolved: 4, Closed: 5 };
-const SYNC_STATES = new Set(['PENDING', 'SYNCED', 'FAILED']);
-const $ = (id) => document.getElementById(id);
+const state = {
+  settings: loadSettings(),
+  technicians: loadTechniciansFromSettings(),
+  records: [],          // always mirrored from Freshdesk, never persisted
+  editingId: "",
+  refreshTimer: null,
+  lastUpdated: null
+};
 
-function readJSON(key, fallback) {
+const el = (id) => document.getElementById(id);
+
+init();
+
+function init() {
+  bindNavigation();
+  bindForm();
+  bindSettings();
+  bindList();
+  fillDefaults(null);
+  renderTechnicians("");
+  loadRecords();
+  startAutoRefresh();
+}
+
+// ---- Navigation (views toggle via the hidden attribute) ----
+function bindNavigation() {
+  el("settings-button").addEventListener("click", () => showView("settings"));
+  el("back-button").addEventListener("click", () => showView("list"));
+  el("settings-back-button").addEventListener("click", () => showView("list"));
+  el("add-button").addEventListener("click", () => openForm(null));
+}
+
+function showView(name) {
+  el("list-view").hidden = name !== "list";
+  el("form-view").hidden = name !== "form";
+  el("settings-view").hidden = name !== "settings";
+  window.scrollTo({ top: 0 });
+  if (name === "list") loadRecords();
+}
+
+// ---- Form ----
+function bindForm() {
+  el("record-form").addEventListener("submit", saveRecord);
+  el("cancel-button").addEventListener("click", () => showView("list"));
+  el("refresh-technicians").addEventListener("click", loadTechnicians);
+  ["startTime", "endTime"].forEach((id) => {
+    el(id).addEventListener("change", () => {
+      if (!el("durationManual").checked) calculateDuration();
+    });
+  });
+  el("durationManual").addEventListener("change", (event) => {
+    const input = el("duration");
+    input.readOnly = !event.target.checked;
+    if (event.target.checked) {
+      input.value = "";
+      input.focus();
+    } else {
+      calculateDuration();
+    }
+  });
+}
+
+function openForm(record) {
+  el("record-form").reset();
+  el("form-error").hidden = true;
+  el("duration").readOnly = true;
+  state.editingId = record ? record.id : "";
+  fillDefaults(record);
+  el("form-heading").textContent = record ? "Edit record" : "Add record";
+  showView("form");
+}
+
+function fillDefaults(record) {
+  el("date").value = record?.date || todayISO();
+  el("startTime").value = record?.startTime || "";
+  el("endTime").value = record?.endTime || "";
+  el("status").value = record?.status || "Open";
+  el("location").value = record?.location || "";
+  el("description").value = record?.description || "";
+  el("parentTicketId").value = record?.parentTicketId || "";
+  el("durationManual").checked = Boolean(record?.durationManual);
+  el("duration").readOnly = !el("durationManual").checked;
+  el("duration").value = record
+    ? (record.durationManual ? String(record.durationMinutes) : formatDuration(record.durationMinutes))
+    : "";
+  renderTechnicians(record?.engineerId || String(state.settings.lastTechnicianId || ""));
+}
+
+function bindList() {
+  el("filter-input").addEventListener("input", renderRecords);
+  el("export-button").addEventListener("click", exportRecords);
+}
+
+// ---- Real-time loading: Freshdesk is the source of truth ----
+function startAutoRefresh() {
+  if (state.refreshTimer) clearInterval(state.refreshTimer);
+  state.refreshTimer = setInterval(() => {
+    if (document.visibilityState === "visible" && !el("list-view").hidden) {
+      loadRecords(true);
+    }
+  }, REFRESH_INTERVAL_MS);
+}
+
+async function loadRecords(silent = false) {
+  const endpoint = normalizeEndpoint(state.settings.syncEndpoint);
   try {
-    const value = localStorage.getItem(key);
-    return value ? JSON.parse(value) : fallback;
-  } catch (_) {
+    const response = await fetch(`${endpoint}/records?limit=100`, { headers: { Accept: "application/json" } });
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    state.records = (payload.records || []).map(normalizeRecord);
+    state.lastUpdated = new Date();
+    renderRecords();
+    setLiveIndicator(false);
+  } catch (error) {
+    if (!silent) showToast(`Could not load records from Freshdesk: ${error.message}`, "error");
+    setLiveIndicator(true);
+  }
+}
+
+function setLiveIndicator(failed) {
+  const node = el("live-indicator");
+  if (!node) return;
+  if (failed) {
+    node.textContent = "Live sync: connection problem — retrying…";
+    node.classList.add("error");
+  } else if (state.lastUpdated) {
+    node.textContent = `Live from Freshdesk · updated ${state.lastUpdated.toLocaleTimeString()}`;
+    node.classList.remove("error");
+  }
+}
+
+function normalizeRecord(record) {
+  const freshdeskTicketId = Number(record.freshdeskTicketId) || null;
+  return {
+    id: String(record.id || freshdeskTicketId || createId()),
+    engineer: text(record.engineer),
+    engineerId: text(record.engineerId),
+    endUserName: text(record.endUserName),
+    endUserEmail: text(record.endUserEmail),
+    endUserPhone: text(record.endUserPhone),
+    date: text(record.date),
+    startTime: text(record.startTime),
+    endTime: text(record.endTime),
+    durationMinutes: Number(record.durationMinutes) || computeMinutes(record.startTime, record.endTime),
+    durationManual: Boolean(record.durationManual),
+    description: text(record.description),
+    location: text(record.location),
+    parentTicketId: text(record.parentTicketId),
+    status: ["Open", "Pending", "Resolved", "Closed"].includes(record.status) ? record.status : "Open",
+    freshdeskTicketId,
+    createdAt: Number(record.createdAt) || Date.now(),
+    updatedAt: Number(record.updatedAt) || Date.now()
+  };
+}
+
+// ---- Save: write straight to Freshdesk, then refresh the live list ----
+async function saveRecord(event) {
+  event.preventDefault();
+  const record = readForm();
+  const validationError = validateRecord(record);
+  if (validationError) {
+    el("form-error").textContent = validationError;
+    el("form-error").hidden = false;
+    return;
+  }
+  const action = state.editingId ? "update" : "create";
+  const confirmed = window.confirm(
+    `${action === "update" ? "Update" : "Create"} the Freshdesk ticket for this record?\n\n` +
+    `Engineer: ${record.engineer}\nEnd user: ${record.endUserName}\nDate: ${record.date} ${record.startTime}-${record.endTime}`
+  );
+  if (!confirmed) return;
+
+  try {
+    const result = await syncRecord(record);
+    showToast(`Freshdesk ticket #${result.ticketId} ${result.action}.`, "success");
+    await loadRecords(true);
+    showView("list");
+  } catch (error) {
+    el("form-error").textContent = `Freshdesk sync failed: ${error.message}`;
+    el("form-error").hidden = false;
+  }
+}
+
+async function syncRecord(record) {
+  const endpoint = normalizeEndpoint(state.settings.syncEndpoint);
+  const payload = {
+    confirmed: true,
+    record: {
+      ...record,
+      durationMinutes: record.durationManual ? Number(record.durationMinutes) : computeMinutes(record.startTime, record.endTime),
+      updatedAt: new Date().toISOString()
+    }
+  };
+  const response = await fetch(`${endpoint}/sync`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const result = await response.json();
+  if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+  return result;
+}
+
+async function deleteRecord(id) {
+  const record = state.records.find((item) => item.id === id);
+  if (!record) return;
+  if (!record.freshdeskTicketId) {
+    showToast("This record has no Freshdesk ticket to delete.", "error");
+    return;
+  }
+  const confirmed = window.confirm(`Delete Freshdesk ticket #${record.freshdeskTicketId}? This cannot be undone.`);
+  if (!confirmed) return;
+  const endpoint = normalizeEndpoint(state.settings.syncEndpoint);
+  try {
+    const response = await fetch(`${endpoint}/records/${record.freshdeskTicketId}`, { method: "DELETE" });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error(result.error || `HTTP ${response.status}`);
+    showToast(`Freshdesk ticket #${record.freshdeskTicketId} deleted.`, "success");
+    await loadRecords(true);
+  } catch (error) {
+    showToast(`Delete failed: ${error.message}`, "error");
+  }
+}
+
+function readForm() {
+  const existing = state.records.find((record) => record.id === state.editingId);
+  const technicianName = el("engineer").value;
+  const technician = findTechnician(technicianName);
+  const startTime = el("startTime").value;
+  const endTime = el("endTime").value;
+  const durationMinutes = el("durationManual").checked
+    ? parseManualDuration(el("duration").value)
+    : computeMinutes(startTime, endTime);
+  return {
+    ...(existing || {}),
+    id: existing?.id || createId(),
+    engineer: technician?.name || technicianName,
+    engineerId: technician ? String(technician.agentId) : "",
+    endUserName: el("endUserName").value.trim(),
+    endUserEmail: el("endUserEmail").value.trim(),
+    endUserPhone: el("endUserPhone").value.trim(),
+    location: el("location").value.trim(),
+    date: el("date").value,
+    startTime,
+    endTime,
+    durationMinutes,
+    durationManual: el("durationManual").checked,
+    status: el("status").value,
+    parentTicketId: el("parentTicketId").value.trim(),
+    description: el("description").value.trim(),
+    freshdeskTicketId: existing?.freshdeskTicketId || null,
+    createdAt: existing?.createdAt || Date.now(),
+    updatedAt: Date.now()
+  };
+}
+
+function validateRecord(record) {
+  if (!record.engineer) return "Technician is required.";
+  if (!record.endUserName) return "End user name is required.";
+  if (!record.endUserEmail) return "End user email is required.";
+  if (!validEmail(record.endUserEmail)) return "End user email is invalid.";
+  if (!record.date) return "Date is required.";
+  if (!record.startTime || !record.endTime) return "Start and end time are required.";
+  if (!record.description) return "Description is required.";
+  if (record.durationManual && (!Number.isFinite(record.durationMinutes) || record.durationMinutes <= 0)) return "Enter a valid manual duration.";
+  return "";
+}
+
+// ---- Rendering ----
+function renderRecords() {
+  const query = el("filter-input").value.trim().toLowerCase();
+  const records = state.records
+    .filter((record) => {
+      if (!query) return true;
+      return [record.engineer, record.endUserName, record.endUserEmail, record.location, record.description, record.parentTicketId, record.date, record.freshdeskTicketId]
+        .join(" ")
+        .toLowerCase()
+        .includes(query);
+    })
+    .sort((a, b) => new Date(`${b.date}T${b.endTime || "00:00"}`) - new Date(`${a.date}T${a.endTime || "00:00"}`));
+
+  el("record-count").textContent = `${records.length} of ${state.records.length} records`;
+  const container = el("records");
+  container.innerHTML = "";
+  el("empty-state").hidden = records.length > 0;
+
+  records.forEach((record) => container.append(recordCard(record)));
+}
+
+function recordCard(record) {
+  const card = document.createElement("article");
+  card.className = "record-card";
+  const duration = record.durationManual ? `${record.durationMinutes}m manual` : formatDuration(computeMinutes(record.startTime, record.endTime));
+  const syncLabel = record.freshdeskTicketId ? `Freshdesk #${record.freshdeskTicketId}` : "Not synced";
+
+  const header = document.createElement("div");
+  header.className = "record-header";
+  const title = document.createElement("div");
+  title.innerHTML = `<strong>${escapeHtml(record.engineer)}</strong><span>${escapeHtml(record.date)} · ${escapeHtml(record.startTime)}-${escapeHtml(record.endTime)}</span>`;
+  const chips = document.createElement("div");
+  chips.className = "chips";
+  chips.innerHTML = `<span class="chip ${record.freshdeskTicketId ? "ok" : "warn"}">${escapeHtml(syncLabel)}</span><span class="chip ${statusClass(record.status)}">${escapeHtml(record.status)}</span>`;
+  header.append(title, chips);
+
+  const meta = document.createElement("div");
+  meta.className = "record-meta";
+  meta.innerHTML = [
+    pill("End user", record.endUserName),
+    pill("Email", record.endUserEmail),
+    pill("Phone", record.endUserPhone || "-"),
+    pill("Duration", duration),
+    pill("Location", record.location || "-"),
+    record.parentTicketId ? pill("Parent", record.parentTicketId) : ""
+  ].filter(Boolean).join("");
+
+  const description = document.createElement("p");
+  description.className = "record-description";
+  description.textContent = record.description;
+
+  const actions = document.createElement("div");
+  actions.className = "record-actions";
+  const edit = document.createElement("button");
+  edit.className = "secondary-button compact";
+  edit.textContent = "Edit";
+  edit.addEventListener("click", () => openForm(record));
+  const remove = document.createElement("button");
+  remove.className = "secondary-button compact danger";
+  remove.textContent = "Delete";
+  remove.addEventListener("click", () => deleteRecord(record.id));
+  actions.append(edit, remove);
+
+  card.append(header, meta, description, actions);
+  return card;
+}
+
+function pill(label, value) {
+  return `<span class="pill"><b>${escapeHtml(label)}</b>${escapeHtml(value || "-")}</span>`;
+}
+
+function statusClass(status) {
+  return { Open: "open", Pending: "pending", Resolved: "resolved", Closed: "closed" }[status] || "open";
+}
+
+// ---- Settings ----
+function bindSettings() {
+  el("save-settings").addEventListener("click", saveSettings);
+  el("test-connection").addEventListener("click", testConnection);
+  el("refresh-technicians-settings").addEventListener("click", loadTechnicians);
+  el("sync-endpoint").value = state.settings.syncEndpoint;
+  el("manual-technicians").value = state.settings.manualTechnicians || "";
+}
+
+function saveSettings() {
+  state.settings.syncEndpoint = normalizeEndpoint(el("sync-endpoint").value);
+  state.settings.manualTechnicians = el("manual-technicians").value.trim();
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
+  el("sync-endpoint").value = state.settings.syncEndpoint;
+  state.technicians = loadTechniciansFromSettings();
+  renderTechnicians();
+  showToast("Settings saved.", "success");
+}
+
+async function testConnection() {
+  const endpoint = normalizeEndpoint(el("sync-endpoint").value);
+  state.settings.syncEndpoint = endpoint;
+  el("sync-endpoint").value = endpoint;
+  const status = el("connection-status");
+  status.textContent = "Testing…";
+  status.classList.remove("success", "error");
+  try {
+    const response = await fetch(`${endpoint}/test`, { headers: { Accept: "application/json" } });
+    const payload = await response.json();
+    if (payload.ok) {
+      status.textContent = "Freshdesk connection OK.";
+      status.classList.add("success");
+    } else {
+      status.textContent = `Connection failed: ${payload.error || "unknown"}`;
+      status.classList.add("error");
+    }
+  } catch (error) {
+    status.textContent = `Connection failed: ${error.message}`;
+    status.classList.add("error");
+  }
+}
+
+async function loadTechnicians() {
+  const endpoint = normalizeEndpoint(el("sync-endpoint")?.value || state.settings.syncEndpoint);
+  showToast("Loading technicians from Freshdesk…");
+  try {
+    const response = await fetch(`${endpoint}/agents`, { headers: { Accept: "application/json" } });
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+    state.technicians = payload.technicians.map((tech) => ({ name: tech.name, agentId: tech.id }));
+    state.settings.manualTechnicians = "";
+    el("manual-technicians").value = "";
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
+    renderTechnicians();
+    showToast(`Loaded ${state.technicians.length} technicians.`, "success");
+  } catch (error) {
+    showToast(`Could not load technicians: ${error.message}`, "error");
+  }
+}
+
+function loadSettings() {
+  try {
+    return { syncEndpoint: DEFAULT_ENDPOINT, manualTechnicians: "", lastTechnicianId: "", ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}") };
+  } catch {
+    return { syncEndpoint: DEFAULT_ENDPOINT, manualTechnicians: "", lastTechnicianId: "" };
+  }
+}
+
+function loadTechniciansFromSettings() {
+  const manual = (state.settings.manualTechnicians || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map(parseTechnicianLine)
+    .filter(Boolean);
+  return manual.length ? manual : FALLBACK_TECHNICIANS;
+}
+
+function parseTechnicianLine(line) {
+  const [name, id] = line.split("|").map((part) => part.trim());
+  const agentId = Number(id);
+  if (!name || !Number.isFinite(agentId) || agentId <= 0) return null;
+  return { name, agentId };
+}
+
+function renderTechnicians(selectedId = "") {
+  const select = el("engineer");
+  select.innerHTML = "";
+  state.technicians.forEach((tech) => {
+    const option = document.createElement("option");
+    option.value = tech.name;
+    select.append(option);
+  });
+  const remembered = state.technicians.find((tech) => String(tech.agentId) === String(selectedId || state.settings.lastTechnicianId));
+  select.value = remembered?.name || state.technicians[0]?.name || "";
+  if (select.value) state.settings.lastTechnicianId = findTechnician(select.value)?.agentId || "";
+}
+
+function findTechnician(name) {
+  return state.technicians.find((tech) => tech.name === name);
+}
+
+// ---- Export: snapshot of the live list (records themselves live in Freshdesk) ----
+function exportRecords() {
+  const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), source: "freshdesk", records: state.records }, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `commverge-onsitelog-${todayISO()}.json`;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+// ---- Helpers ----
+function normalizeEndpoint(value) {
+  const fallback = DEFAULT_ENDPOINT;
+  const input = String(value || fallback).trim() || fallback;
+  try {
+    const url = new URL(input);
+    if (!["http:", "https:"].includes(url.protocol)) return fallback;
+    url.pathname = url.pathname.replace(/\/+$/, "");
+    return url.toString().replace(/\/$/, "");
+  } catch {
     return fallback;
   }
 }
 
-function writeJSON(key, value) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-    return true;
-  } catch (_) {
-    showToast('Browser storage is full or unavailable. Export a JSON backup.', 'error');
-    return false;
-  }
-}
-
-function text(value) {
-  return value == null ? '' : String(value);
-}
-
-function normalizeRecord(item) {
-  const status = STATUS_TO_FRESHDESK[text(item.status)] ? text(item.status) : 'Open';
-  const syncState = SYNC_STATES.has(text(item.syncState)) ? text(item.syncState) : 'PENDING';
-  const ticketId = Number(item.freshdeskTicketId);
-  return {
-    id: text(item.id) || makeId(),
-    engineer: text(item.engineer),
-    engineerId: text(item.engineerId) || (Number(item.engineerId) ? String(item.engineerId) : ''),
-    endUserName: text(item.endUserName),
-    endUserEmail: text(item.endUserEmail),
-    endUserPhone: text(item.endUserPhone),
-    date: text(item.date),
-    startTime: text(item.startTime),
-    endTime: text(item.endTime),
-    durationMinutes: Number.isFinite(Number(item.durationMinutes)) ? Number(item.durationMinutes) : 0,
-    durationManual: Boolean(item.durationManual),
-    description: text(item.description),
-    location: text(item.location),
-    parentTicketId: text(item.parentTicketId),
-    status,
-    syncState,
-    freshdeskTicketId: Number.isFinite(ticketId) && ticketId > 0 ? ticketId : null,
-    lastSyncError: item.lastSyncError ? text(item.lastSyncError) : '',
-    createdAt: Number(item.createdAt) || Date.now(),
-    updatedAt: Number(item.updatedAt) || Date.now()
-  };
-}
-
-function loadRecords() {
-  const value = readJSON(RECORDS_KEY, []);
-  return Array.isArray(value) ? value.map(normalizeRecord) : [];
-}
-
-function loadSettings() {
-  const value = readJSON(SETTINGS_KEY, {});
-  return {
-    syncEndpoint: text(value.syncEndpoint).trim() || DEFAULT_SYNC_ENDPOINT,
-    manualTechnicians: text(value.manualTechnicians)
-  };
-}
-
-function parseManualTechnicians(value) {
-  const seen = new Set();
-  const result = [];
-  text(value).split(/\r?\n/).forEach((line) => {
-    const parts = line.split('|');
-    if (parts.length < 2) return;
-    const name = parts[0].trim();
-    const id = Number(parts[1].trim());
-    if (!name || !Number.isFinite(id) || id <= 0 || seen.has(id)) return;
-    seen.add(id);
-    result.push({ name, id });
-  });
-  return result;
-}
-
-function loadTechnicians() {
-  const manual = parseManualTechnicians(settings.manualTechnicians);
-  if (manual.length) return manual;
-  const cached = readJSON(TECHNICIANS_KEY, []);
-  if (Array.isArray(cached) && cached.length) {
-    return cached.filter((item) => item && text(item.name) && Number(item.id) > 0)
-      .map((item) => ({ name: text(item.name), id: Number(item.id) }));
-  }
-  return DEFAULT_TECHNICIANS.map((item) => ({ ...item }));
-}
-
-let records = loadRecords();
-let settings = loadSettings();
-let technicians = loadTechnicians();
-let toastTimer = null;
-
-function makeId() {
-  if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
-  return `record-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function pad(value) { return String(value).padStart(2, '0'); }
-
-function localDate() {
-  const now = new Date();
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-}
-
-function localTime() {
-  const now = new Date();
-  return `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-}
-
 function computeMinutes(start, end) {
-  const parse = (value) => {
-    const match = /^(\d{2}):(\d{2})$/.exec(text(value).trim());
-    if (!match) return null;
-    const hours = Number(match[1]);
-    const minutes = Number(match[2]);
-    if (hours > 23 || minutes > 59) return null;
-    return hours * 60 + minutes;
-  };
-  const startMinutes = parse(start);
-  const endMinutes = parse(end);
-  if (startMinutes == null || endMinutes == null) return null;
-  let difference = endMinutes - startMinutes;
-  if (difference <= 0) difference += 24 * 60;
-  return difference;
+  const s = parseTime(start);
+  const e = parseTime(end);
+  if (s === null || e === null) return 0;
+  let diff = e - s;
+  if (diff < 0) diff += 24 * 60;
+  return diff;
+}
+
+function parseTime(value) {
+  const match = /^(\d{2}):(\d{2})$/.exec(String(value || "").trim());
+  if (!match) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
 }
 
 function formatDuration(minutes) {
-  const value = Number(minutes) || 0;
-  if (value <= 0) return '0m';
-  const hours = Math.floor(value / 60);
-  const mins = value % 60;
+  const safe = Math.max(0, Number(minutes) || 0);
+  const hours = Math.floor(safe / 60);
+  const mins = safe % 60;
   if (hours && mins) return `${hours}h ${mins}m`;
-  return hours ? `${hours}h` : `${mins}m`;
+  if (hours) return `${hours}h`;
+  return `${mins}m`;
 }
 
 function parseManualDuration(value) {
-  const input = text(value).trim().toLowerCase();
-  if (!input) return null;
-  if (/h/.test(input) && /m/.test(input)) {
-    const hourMatch = /(\d+(?:\.\d+)?)\s*h/.exec(input);
-    const minuteMatch = /(\d+)\s*m/.exec(input);
-    if (!hourMatch && !minuteMatch) return null;
-    return Math.floor((hourMatch ? Number(hourMatch[1]) * 60 : 0) + (minuteMatch ? Number(minuteMatch[1]) : 0));
-  }
-  if (input.endsWith('h')) {
-    const hours = Number(input.slice(0, -1).trim());
-    return Number.isFinite(hours) ? Math.floor(hours * 60) : null;
-  }
-  if (input.endsWith('m')) {
-    const minutes = Number(input.slice(0, -1).trim());
-    return Number.isFinite(minutes) ? Math.floor(minutes) : null;
-  }
-  const minutes = Number(input);
-  return Number.isFinite(minutes) ? Math.floor(minutes) : null;
+  const input = String(value || "").trim().toLowerCase();
+  if (!input) return 0;
+  let match = /^(\d+(?:\.\d+)?)h(?:\s*(\d+)m?)?$/.exec(input);
+  if (match) return Math.floor(Number(match[1]) * 60 + (Number(match[2]) || 0));
+  match = /^(\d+)m$/.exec(input);
+  if (match) return Number(match[1]);
+  match = /^(\d+(?:\.\d+)?)$/.exec(input);
+  if (match) return Math.floor(Number(match[1]));
+  return 0;
 }
 
-function escapeHTML(value) {
-  return text(value).replace(/[&<>'"]/g, (character) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;'
-  })[character]);
+function calculateDuration() {
+  const minutes = computeMinutes(el("startTime").value, el("endTime").value);
+  el("duration").value = minutes ? formatDuration(minutes) : "";
 }
 
-function showToast(message, type = '') {
-  const toast = $('toast');
+function validEmail(value) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+function todayISO() {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${now.getFullYear()}-${month}-${day}`;
+}
+
+function createId() {
+  if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+  return `rec-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function text(value) {
+  return String(value ?? "").trim();
+}
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
+}
+
+let toastTimer = null;
+function showToast(message, type = "") {
+  const toast = el("toast");
   toast.textContent = message;
-  toast.className = `toast ${type}`.trim();
+  toast.classList.remove("error", "success");
+  if (type) toast.classList.add(type);
   toast.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toast.hidden = true; }, 6000);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3600);
 }
-
-function showView(view) {
-  ['list', 'form', 'settings'].forEach((name) => {
-    $(`${name}-view`).hidden = name !== view;
-  });
-  if (view === 'list') renderRecords();
-  window.scrollTo({ top: 0, behavior: 'smooth' });
-}
-
-function renderRecords() {
-  const filter = $('filter-input').value.trim().toLowerCase();
-  const filtered = records.filter((record) => {
-    const haystack = [
-      record.engineer, record.endUserName, record.endUserEmail, record.endUserPhone,
-      record.location, record.description, record.parentTicketId, record.freshdeskTicketId,
-      record.status
-    ].join(' ').toLowerCase();
-    return !filter || haystack.includes(filter);
-  });
-  $('record-count').textContent = `${filtered.length} of ${records.length} record${records.length === 1 ? '' : 's'}`;
-  $('empty-state').hidden = filtered.length > 0;
-  if (!filtered.length) {
-    $('empty-state').querySelector('strong').textContent = records.length ? 'No matching records' : 'No records yet';
-    $('empty-state').querySelector('p').textContent = records.length
-      ? 'Try a different filter.' : 'Tap + Add record to create your first onsite work record.';
-  }
-  $('records').innerHTML = filtered.map((record) => {
-    const statusClass = `status-${record.status.toLowerCase()}`;
-    const ticket = record.freshdeskTicketId
-      ? `<span class="record-ticket">Freshdesk ticket #${escapeHTML(record.freshdeskTicketId)}</span>` : '';
-    const error = record.lastSyncError
-      ? `<span class="record-error">Sync error: ${escapeHTML(record.lastSyncError)}</span>` : '';
-    return `<article class="record-card" data-id="${escapeHTML(record.id)}">
-      <div class="record-top">
-        <div><h3 class="record-title">${escapeHTML(record.engineer || 'Unassigned')}</h3>
-        <p class="record-customer">${escapeHTML(record.endUserName)} · ${escapeHTML(record.endUserPhone)}</p></div>
-        <span class="status-badge ${statusClass}">${escapeHTML(record.status)}</span>
-      </div>
-      <div class="record-meta">
-        <span>${escapeHTML(record.date || 'No date')} · ${escapeHTML(record.startTime || '--:--')}–${escapeHTML(record.endTime || '--:--')} · ${escapeHTML(formatDuration(record.durationMinutes))}</span>
-        ${record.location ? `<span>${escapeHTML(record.location)}</span>` : ''}
-        ${record.parentTicketId ? `<span>Parent ticket: ${escapeHTML(record.parentTicketId)}</span>` : ''}
-        ${ticket}${error}
-      </div>
-      <div class="record-actions">
-        <button class="secondary-button" type="button" data-action="edit">Edit</button>
-        <button class="secondary-button" type="button" data-action="sync">Sync</button>
-        <button class="danger-button" type="button" data-action="delete">Delete</button>
-      </div>
-    </article>`;
-  }).join('');
-}
-
-function renderTechnicianOptions(selectedId) {
-  const select = $('engineer');
-  const selected = text(selectedId) || localStorage.getItem(LAST_TECHNICIAN_KEY) || '';
-  select.innerHTML = technicians.map((technician) => {
-    const isSelected = String(technician.id) === String(selected) ? ' selected' : '';
-    return `<option value="${escapeHTML(technician.id)}"${isSelected}>${escapeHTML(technician.name)}</option>`;
-  }).join('');
-  if (!select.value && technicians.length) select.selectedIndex = 0;
-}
-
-function updateDuration() {
-  if ($('durationManual').checked) return;
-  const minutes = computeMinutes($('startTime').value, $('endTime').value);
-  $('duration').value = minutes == null ? '' : formatDuration(minutes);
-}
-
-function openForm(record = null) {
-  $('record-form').reset();
-  $('form-error').hidden = true;
-  $('record-id').value = record ? record.id : '';
-  $('form-heading').textContent = record ? 'Edit record' : 'Add record';
-  $('syncNow').checked = true;
-  $('durationManual').checked = Boolean(record && record.durationManual);
-  $('duration').readOnly = !($('durationManual').checked);
-  if (record) {
-    ['engineer', 'endUserName', 'endUserEmail', 'endUserPhone', 'location', 'date',
-      'startTime', 'endTime', 'status', 'parentTicketId', 'description'].forEach((key) => {
-      if ($(key)) $(key).value = record[key] || '';
-    });
-    renderTechnicianOptions(record.engineerId);
-    $('duration').value = record.durationManual ? formatDuration(record.durationMinutes) : '';
-  } else {
-    $('date').value = localDate();
-    $('startTime').value = localTime();
-    $('endTime').value = localTime();
-    renderTechnicianOptions();
-  }
-  updateDuration();
-  showView('form');
-}
-
-function readForm() {
-  const engineerSelect = $('engineer');
-  const selected = engineersOption(engineerSelect);
-  const manual = $('durationManual').checked;
-  const calculated = computeMinutes($('startTime').value, $('endTime').value);
-  const durationMinutes = manual ? parseManualDuration($('duration').value) : calculated;
-  const record = {
-    id: $('record-id').value || makeId(),
-    engineer: selected ? selected.name : '',
-    engineerId: selected ? String(selected.id) : '',
-    endUserName: $('endUserName').value.trim(),
-    endUserEmail: $('endUserEmail').value.trim(),
-    endUserPhone: $('endUserPhone').value.trim(),
-    date: $('date').value,
-    startTime: $('startTime').value,
-    endTime: $('endTime').value,
-    durationMinutes: durationMinutes == null ? 0 : durationMinutes,
-    durationManual: manual,
-    description: $('description').value.trim(),
-    location: $('location').value.trim(),
-    parentTicketId: $('parentTicketId').value.trim(),
-    status: $('status').value,
-    syncNow: $('syncNow').checked
-  };
-  if (!record.engineer) throw new Error('Please select a field technician.');
-  if (!record.endUserName || !record.endUserEmail || !record.endUserPhone || !record.description) {
-    throw new Error('End user name, email, phone and description are required.');
-  }
-  if (!/^\S+@\S+\.\S+$/.test(record.endUserEmail)) throw new Error('Please enter a valid end user email.');
-  if (!record.date || calculated == null) throw new Error('Please enter a valid date, start time and end time.');
-  if (manual && (durationMinutes == null || durationMinutes <= 0)) {
-    throw new Error('Enter a valid manual duration, for example 1.5h, 90m or 90.');
-  }
-  return record;
-}
-
-function engineersOption(select) {
-  const option = select.options[select.selectedIndex];
-  if (!option || !option.value) return null;
-  return technicians.find((technician) => String(technician.id) === option.value) || {
-    name: option.textContent, id: Number(option.value)
-  };
-}
-
-function saveRecord(event) {
-  event.preventDefault();
-  let input;
-  try {
-    input = readForm();
-  } catch (error) {
-    $('form-error').textContent = error.message;
-    $('form-error').hidden = false;
-    return;
-  }
-  const existing = records.find((record) => record.id === input.id);
-  const record = normalizeRecord({
-    ...(existing || {}),
-    ...input,
-    createdAt: existing ? existing.createdAt : Date.now(),
-    updatedAt: Date.now(),
-    syncState: existing ? existing.syncState : 'PENDING',
-    freshdeskTicketId: existing ? existing.freshdeskTicketId : null,
-    lastSyncError: existing ? existing.lastSyncError : ''
-  });
-  delete record.syncNow;
-  const index = records.findIndex((item) => item.id === record.id);
-  if (index >= 0) records[index] = record; else records.unshift(record);
-  if (!writeJSON(RECORDS_KEY, records)) return;
-  localStorage.setItem(LAST_TECHNICIAN_KEY, record.engineerId);
-  renderRecords();
-  showView('list');
-  showToast(existing ? 'Record updated and saved locally.' : 'Record saved locally.', 'success');
-  if (input.syncNow) syncRecord(record);
-}
-
-function deleteRecord(id) {
-  const record = records.find((item) => item.id === id);
-  if (!record) return;
-  if (!window.confirm(`Delete this local record for ${record.endUserName || 'this customer'}?\nThis does not delete the Freshdesk ticket.`)) return;
-  records = records.filter((item) => item.id !== id);
-  writeJSON(RECORDS_KEY, records);
-  renderRecords();
-  showToast('Local record deleted. Freshdesk ticket was not changed.', 'success');
-}
-
-async function responseJSON(response) {
-  const contentType = response.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) return response.json();
-  const body = await response.text();
-  if (contentType.includes('text/html') || /^\s*<!doctype html/i.test(body)) {
-    throw new Error(`HTTP ${response.status} returned HTML instead of JSON. The sync endpoint may not be a deployed backend.`);
-  }
-  throw new Error(body.slice(0, 180) || `HTTP ${response.status}`);
-}
-
-async function syncRecord(record) {
-  const action = record.freshdeskTicketId ? `update Freshdesk ticket #${record.freshdeskTicketId}` : 'create a Freshdesk ticket';
-  if (!window.confirm(`Save and sync this record?\nThis will ${action}. Continue?`)) return;
-  const endpoint = settings.syncEndpoint.replace(/\/$/, '');
-  try {
-    const response = await fetch(`${endpoint}/sync`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify({ record, confirmed: true })
-    });
-    const data = await responseJSON(response);
-    if (!response.ok || !data.ok) throw new Error(data.error || `HTTP ${response.status}`);
-    const current = records.find((item) => item.id === record.id);
-    if (current) {
-      current.freshdeskTicketId = Number(data.ticketId) || current.freshdeskTicketId;
-      current.syncState = 'SYNCED';
-      current.lastSyncError = '';
-      current.updatedAt = Date.now();
-      writeJSON(RECORDS_KEY, records);
-      renderRecords();
-    }
-    showToast(`Freshdesk sync successful${current && current.freshdeskTicketId ? ` · ticket #${current.freshdeskTicketId}` : ''}.`, 'success');
-  } catch (error) {
-    const current = records.find((item) => item.id === record.id);
-    if (current) {
-      current.syncState = 'FAILED';
-      current.lastSyncError = text(error.message).slice(0, 500);
-      current.updatedAt = Date.now();
-      writeJSON(RECORDS_KEY, records);
-      renderRecords();
-    }
-    showToast(`Saved locally, but Freshdesk sync failed: ${error.message}`, 'error');
-  }
-}
-
-async function testConnection() {
-  const status = $('connection-status');
-  status.className = 'connection-status';
-  status.textContent = 'Testing server-side Freshdesk connection…';
-  try {
-    const response = await fetch(`${settings.syncEndpoint.replace(/\/$/, '')}/test`, { headers: { 'Accept': 'application/json' } });
-    const data = await responseJSON(response);
-    if (!response.ok || !data.ok) throw new Error(data.error || `HTTP ${response.status}`);
-    status.className = 'connection-status success';
-    status.textContent = 'Connection successful.';
-  } catch (error) {
-    status.className = 'connection-status error';
-    status.textContent = `Connection failed: ${error.message}`;
-  }
-}
-
-async function refreshTechnicians() {
-  const manual = parseManualTechnicians(settings.manualTechnicians);
-  if (manual.length) {
-    showToast('A manual technician list is active; edit it in Settings instead.', 'error');
-    return;
-  }
-  try {
-    const response = await fetch(`${settings.syncEndpoint.replace(/\/$/, '')}/agents`, { headers: { 'Accept': 'application/json' } });
-    const data = await responseJSON(response);
-    if (!response.ok || !data.ok || !Array.isArray(data.technicians) || !data.technicians.length) {
-      throw new Error(data.error || 'No technicians returned.');
-    }
-    technicians = data.technicians.map((item) => ({ name: text(item.name), id: Number(item.id) }))
-      .filter((item) => item.name && item.id > 0);
-    writeJSON(TECHNICIANS_KEY, technicians);
-    renderTechnicianOptions();
-    showToast(`Loaded ${technicians.length} technicians.`, 'success');
-  } catch (error) {
-    showToast(`Could not load technicians: ${error.message}. Bundled list retained.`, 'error');
-  }
-}
-
-function exportRecords() {
-  const blob = new Blob([JSON.stringify(records, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `onsite-log-records-${localDate()}.json`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  showToast('JSON backup exported.', 'success');
-}
-
-function importRecords() {
-  $('import-file').click();
-}
-
-async function handleImport(event) {
-  const file = event.target.files && event.target.files[0];
-  event.target.value = '';
-  if (!file) return;
-  try {
-    const parsed = JSON.parse(await file.text());
-    if (!Array.isArray(parsed)) throw new Error('The backup must contain a JSON array of records.');
-    const imported = parsed.map(normalizeRecord);
-    if (!window.confirm(`Replace the ${records.length} local record(s) with ${imported.length} imported record(s)?`)) return;
-    records = imported;
-    writeJSON(RECORDS_KEY, records);
-    renderRecords();
-    showToast(`Imported ${imported.length} records.`, 'success');
-  } catch (error) {
-    showToast(`Import failed: ${error.message}`, 'error');
-  }
-}
-
-function saveSettings() {
-  settings = {
-    syncEndpoint: $('sync-endpoint').value.trim() || DEFAULT_SYNC_ENDPOINT,
-    manualTechnicians: $('manual-technicians').value.trim()
-  };
-  writeJSON(SETTINGS_KEY, settings);
-  technicians = loadTechnicians();
-  renderTechnicianOptions();
-  showToast('Settings saved.', 'success');
-  showView('list');
-}
-
-function bindEvents() {
-  $('add-button').addEventListener('click', () => openForm());
-  $('back-button').addEventListener('click', () => showView('list'));
-  $('cancel-button').addEventListener('click', () => showView('list'));
-  $('settings-button').addEventListener('click', () => {
-    $('sync-endpoint').value = settings.syncEndpoint;
-    $('manual-technicians').value = settings.manualTechnicians;
-    $('connection-status').textContent = '';
-    showView('settings');
-  });
-  $('settings-back-button').addEventListener('click', () => showView('list'));
-  $('save-settings').addEventListener('click', saveSettings);
-  $('test-connection').addEventListener('click', testConnection);
-  $('refresh-technicians').addEventListener('click', refreshTechnicians);
-  $('refresh-technicians-settings').addEventListener('click', refreshTechnicians);
-  $('export-button').addEventListener('click', exportRecords);
-  $('import-button').addEventListener('click', importRecords);
-  $('import-file').addEventListener('change', handleImport);
-  $('filter-input').addEventListener('input', renderRecords);
-  $('record-form').addEventListener('submit', saveRecord);
-  $('startTime').addEventListener('input', updateDuration);
-  $('endTime').addEventListener('input', updateDuration);
-  $('durationManual').addEventListener('change', () => {
-    $('duration').readOnly = !$('durationManual').checked;
-    if ($('durationManual').checked) {
-      const minutes = computeMinutes($('startTime').value, $('endTime').value);
-      $('duration').value = minutes == null ? '' : formatDuration(minutes);
-    } else updateDuration();
-  });
-  $('records').addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-action]');
-    if (!button) return;
-    const card = button.closest('.record-card');
-    const record = records.find((item) => item.id === card.dataset.id);
-    if (!record) return;
-    if (button.dataset.action === 'edit') openForm(record);
-    if (button.dataset.action === 'delete') deleteRecord(record.id);
-    if (button.dataset.action === 'sync') syncRecord(record);
-  });
-}
-
-bindEvents();
-renderTechnicianOptions();
-renderRecords();

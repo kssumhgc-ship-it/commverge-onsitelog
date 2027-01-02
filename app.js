@@ -452,6 +452,7 @@ function renderTechnicians(selectedId = "") {
   state.technicians.forEach((tech) => {
     const option = document.createElement("option");
     option.value = tech.name;
+    option.textContent = tech.name;
     select.append(option);
   });
   const remembered = state.technicians.find((tech) => String(tech.agentId) === String(selectedId || state.settings.lastTechnicianId));
